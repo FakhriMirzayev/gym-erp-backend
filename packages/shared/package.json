@@ -1,0 +1,16 @@
+{
+  "name": "@gym-erp/shared",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@gym-erp/config": "workspace:*",
+    "typescript": "^5.6.3"
+  }
+}

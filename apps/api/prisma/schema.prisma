@@ -1,0 +1,201 @@
+// ---------------------------------------------------------------------------
+// Gym ERP - database schema
+// Phase 0 Lite: foundation tables only (tenant, roles, users, sessions,
+// settings, audit). Domain tables (members, memberships, attendance, products,
+// inventory, sales) are introduced by their own modules in later phases via
+// additive migrations. Nothing here needs to change when they arrive.
+// ---------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+  // IMPORTANT: before the first production deploy, confirm the Fornex host OS
+  // and OpenSSL version and add the matching target, e.g.
+  //   binaryTargets = ["native", "debian-openssl-3.0.x"]
+  // A mismatch fails at RUNTIME in production, not at build time.
+  binaryTargets = ["native"]
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum SettingValueType {
+  STRING
+  NUMBER
+  BOOLEAN
+  JSON
+}
+
+// ---------------------------------------------------------------------------
+// Tenant
+// One row in v1. Every business table carries tenantId from day one so that
+// adding gym #2 later is a feature, not a migration of every table.
+// ---------------------------------------------------------------------------
+model Tenant {
+  id        String       @id @db.Char(24)
+  name      String       @db.VarChar(160)
+  slug      String       @unique(map: "uq_tenants_slug") @db.VarChar(80)
+  status    TenantStatus @default(ACTIVE)
+  createdAt DateTime     @default(now()) @db.DateTime(3)
+  updatedAt DateTime     @updatedAt @db.DateTime(3)
+
+  roles     Role[]
+  users     User[]
+  sessions  Session[]
+  settings  Setting[]
+  auditLogs AuditLog[]
+
+  @@map("tenants")
+}
+
+// ---------------------------------------------------------------------------
+// Role
+// `permissions` is a JSON string array seeded from DEFAULT_ROLE_PERMISSIONS.
+// Storing it on the row means custom roles later need no schema change and no
+// new join table.
+// ---------------------------------------------------------------------------
+model Role {
+  id          String    @id @db.Char(24)
+  tenantId    String    @db.Char(24)
+  key         String    @db.VarChar(48)
+  name        String    @db.VarChar(80)
+  description String?   @db.VarChar(255)
+  permissions Json
+  isSystem    Boolean   @default(false)
+  sortOrder   Int       @default(0)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+  deletedAt   DateTime? @db.DateTime(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_roles_tenant")
+  users  User[]
+
+  @@unique([tenantId, key], map: "uq_roles_tenant_key")
+  @@index([tenantId, deletedAt], map: "ix_roles_tenant_deleted")
+  @@map("roles")
+}
+
+// ---------------------------------------------------------------------------
+// User (staff)
+// Login identifier is `username` (decision D3): small gyms often have no staff
+// email addresses, and email-based reset would require outbound mail the
+// shared host cannot provide. Password resets are administrator-initiated.
+// ---------------------------------------------------------------------------
+model User {
+  id                 String     @id @db.Char(24)
+  tenantId           String     @db.Char(24)
+  roleId             String     @db.Char(24)
+  username           String     @db.VarChar(48)
+  passwordHash       String     @db.VarChar(255)
+  fullName           String     @db.VarChar(160)
+  email              String?    @db.VarChar(160)
+  phone              String?    @db.VarChar(20)
+  status             UserStatus @default(ACTIVE)
+  mustChangePassword Boolean    @default(false)
+  failedLoginCount   Int        @default(0)
+  lockedUntil        DateTime?  @db.DateTime(3)
+  lastLoginAt        DateTime?  @db.DateTime(3)
+  passwordChangedAt  DateTime?  @db.DateTime(3)
+  createdAt          DateTime   @default(now()) @db.DateTime(3)
+  updatedAt          DateTime   @updatedAt @db.DateTime(3)
+  createdById        String?    @db.Char(24)
+  updatedById        String?    @db.Char(24)
+  deletedAt          DateTime?  @db.DateTime(3)
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_users_tenant")
+  role     Role      @relation(fields: [roleId], references: [id], onDelete: Restrict, map: "fk_users_role")
+  sessions Session[]
+
+  // Uniqueness is scoped to the tenant, never global: gym B must be free to
+  // have its own "admin" account. See open note OQ-1 about how this interacts
+  // with single-domain multi-tenant login.
+  @@unique([tenantId, username], map: "uq_users_tenant_username")
+  @@index([tenantId, status, deletedAt], map: "ix_users_tenant_status")
+  @@index([tenantId, roleId], map: "ix_users_tenant_role")
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// Opaque token, SHA-256 hashed at rest. The raw token exists only in the
+// user's cookie: a database leak does not hand an attacker live sessions.
+// ---------------------------------------------------------------------------
+model Session {
+  id            String    @id @db.Char(24)
+  tenantId      String    @db.Char(24)
+  userId        String    @db.Char(24)
+  tokenHash     String    @unique(map: "uq_sessions_token_hash") @db.Char(64)
+  expiresAt     DateTime  @db.DateTime(3)
+  lastSeenAt    DateTime  @db.DateTime(3)
+  revokedAt     DateTime? @db.DateTime(3)
+  revokedReason String?   @db.VarChar(64)
+  ip            String?   @db.VarChar(64)
+  userAgent     String?   @db.VarChar(255)
+  createdAt     DateTime  @default(now()) @db.DateTime(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_sessions_tenant")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade, map: "fk_sessions_user")
+
+  @@index([userId, revokedAt], map: "ix_sessions_user_revoked")
+  @@index([expiresAt], map: "ix_sessions_expires")
+  @@map("sessions")
+}
+
+// ---------------------------------------------------------------------------
+// Setting
+// Key and type are structure (code). Value is business data (database).
+// ---------------------------------------------------------------------------
+model Setting {
+  id          String           @id @db.Char(24)
+  tenantId    String           @db.Char(24)
+  key         String           @db.VarChar(80)
+  value       String           @db.Text
+  valueType   SettingValueType @default(STRING)
+  updatedById String?          @db.Char(24)
+  createdAt   DateTime         @default(now()) @db.DateTime(3)
+  updatedAt   DateTime         @updatedAt @db.DateTime(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_settings_tenant")
+
+  @@unique([tenantId, key], map: "uq_settings_tenant_key")
+  @@map("settings")
+}
+
+// ---------------------------------------------------------------------------
+// AuditLog
+// Append-only. Stores CHANGED FIELDS ONLY, not full row copies: full copies of
+// every row on every edit bloat a shared-hosting database within months.
+// Reads are never logged.
+// ---------------------------------------------------------------------------
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  tenantId   String   @db.Char(24)
+  userId     String?  @db.Char(24)
+  action     String   @db.VarChar(64)
+  entityType String?  @db.VarChar(48)
+  entityId   String?  @db.VarChar(48)
+  summary    String   @db.VarChar(255)
+  changes    Json?
+  ip         String?  @db.VarChar(64)
+  userAgent  String?  @db.VarChar(255)
+  requestId  String?  @db.VarChar(32)
+  createdAt  DateTime @default(now()) @db.DateTime(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_audit_logs_tenant")
+
+  @@index([tenantId, createdAt], map: "ix_audit_tenant_created")
+  @@index([tenantId, entityType, entityId], map: "ix_audit_tenant_entity")
+  @@index([tenantId, userId, createdAt], map: "ix_audit_tenant_user")
+  @@map("audit_logs")
+}
